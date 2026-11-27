@@ -4,7 +4,7 @@
   "version": "0.3.0",
   "description": "Run OpenAI Codex CLI (GPT) as a whitelist-isolated worker with a live native-style process viewer inside Antigravity.",
   "logo": "assets/logo.svg",
-  "repository": "https://github.com/Silhouette-my/codex-in-anti",
+  "repository": "https://github.com/superguyDiluc/codex-in-anti",
   "suggestedPrompts": [
     "Delegate implementing this module to Codex Worker and inspect the live progress",
     "Run a bounded Codex task in an isolated git worktree branch and review the diff",
