@@ -38,7 +38,7 @@ interface CommentaryEvent {
 
 interface ErrorEvent {
   seq: number;
-  kind: "error" | "log";
+  kind: "error" | "log" | "warning";
   message?: string;
   text?: string;
 }
@@ -70,10 +70,13 @@ interface HandoffResult {
   next_steps?: string[];
 }
 
+type RunStatus = "running" | "done" | "error" | "cancelled";
+
 interface RunSnapshot {
   run_id: string;
   source?: "mcp" | "cli";
-  status: "running" | "done" | "error" | "cancelled";
+  protocol_state?: string;
+  status: RunStatus;
   cwd: string;
   mode: string;
   config_mode: string;
@@ -82,10 +85,12 @@ interface RunSnapshot {
   prompt_preview?: string;
   started_at?: number;
   elapsed_sec?: number;
+  idle_sec?: number;
   duration_sec?: number | null;
   session_id?: string | null;
   tokens_used?: number | null;
   usage?: UsageInfo | null;
+  touched_files?: string[];
   worktree?: { path: string; branch: string; base_repo: string; cleanup_command: string } | null;
   result?: HandoffResult | string | null;
   error?: string | null;
@@ -94,11 +99,14 @@ interface RunSnapshot {
 }
 
 type SemanticKind = "read" | "list" | "search" | "exec";
+type CommandOutcome = "running" | "ok" | "benign_probe" | "nonzero" | "failed";
 
 interface ClassifiedCmd {
   semantic: SemanticKind;
+  outcome: CommandOutcome;
   label: string;
   isProseLabel: boolean;
+  exitBadge: string | null;
 }
 
 type TimelineBlock =
@@ -107,7 +115,13 @@ type TimelineBlock =
 
 const AuxPaneResponseSchema = z.object({ isError: z.boolean().optional() }).passthrough();
 
-const app = new App({ name: "Codex Worker", version: "0.2.0" }, {});
+const REAL_ERROR_OUTPUT_RE =
+  /(?:Traceback \(most recent call last\)|SyntaxError:|IndentationError:|AssertionError|===+ FAILURES ===+|===+ ERRORS ===+|command not found|No such file or directory|Permission denied|Operation not permitted|regex parse error|unrecognized option|invalid option|fatal:)/i;
+
+const LEADING_ENV_PREFIX_RE =
+  /^(?:(?:pwd|cd\s+\S+)\s*(?:&&|;)\s*)*(?:env\s+)?(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+)*(?:timeout\s+(?:-\S+\s+)*\S+\s+)?/i;
+
+const app = new App({ name: "Codex Worker", version: "0.3.0" }, {});
 
 let viewMode: "run" | "panel" = "run";
 let panelRuns: RunSnapshot[] = [];
@@ -115,7 +129,7 @@ let activeRunId: string | null = null;
 let currentRun: RunSnapshot | null = null;
 let timelineEntries: TimelineEvent[] = [];
 let itemIndexById = new Map<string, number>();
-let expandedCmdIds = new Set<string>();
+let cmdOpenOverrides = new Map<string, boolean>();
 let groupOpenOverrides = new Map<string, boolean>();
 let traceExpanded = true;
 let promptExpanded = false;
@@ -199,54 +213,198 @@ function shortFileName(filePath: string, cwd: string): string {
   return normFile;
 }
 
-function classifyCommand(cmdEv: CommandEvent): ClassifiedCmd {
+function stripEnvAndWrapperPrefix(segment: string): string {
+  return segment.trim().replace(LEADING_ENV_PREFIX_RE, "").trim();
+}
+
+function extractTailClause(rawCmd: string): string {
+  // 按顶层换行、分号或 && 提取最后一条实际决定退出码的子命令
+  const parts = rawCmd
+    .split(/(?:\r?\n|;|&&)/)
+    .map((s) => stripEnvAndWrapperPrefix(s))
+    .filter((s) => s.length > 0);
+  return parts.length > 0 ? parts[parts.length - 1] : stripEnvAndWrapperPrefix(rawCmd);
+}
+
+function detectBenignNonZeroKind(
+  rawCmd: string,
+  exitCode: number,
+  output: string,
+): "search_nomatch" | "diff_or_test_check" | null {
+  if (exitCode !== 1) return null;
+  if (REAL_ERROR_OUTPUT_RE.test(output || "")) return null;
+
+  const tail = extractTailClause(rawCmd);
+  if (/^(?:rg|grep|egrep|fgrep|git\s+grep)\b/.test(tail) && !/--files\b/.test(tail)) {
+    return "search_nomatch";
+  }
+  if (
+    /^(?:git\s+diff\s+.*(?:--quiet|--exit-code)|diff\s+-q\b|cmp\s+-s\b|test\s+|\[[\s\S]+\]$)/.test(
+      tail,
+    )
+  ) {
+    return "diff_or_test_check";
+  }
+  return null;
+}
+
+function classifyCommand(
+  cmdEv: CommandEvent,
+  runStatus: RunStatus,
+  isLastCommandInFailedRun: boolean,
+): ClassifiedCmd {
   const raw = (cmdEv.display_command || cmdEv.command || "").trim();
-  const failed = typeof cmdEv.exit_code === "number" && cmdEv.exit_code !== 0;
-  if (failed) {
+  const oneLineRaw = raw.replace(/\s+/g, " ");
+
+  if (cmdEv.status === "in_progress" || cmdEv.exit_code === null) {
     return {
       semantic: "exec",
-      label: `Command failed (${raw})`,
-      isProseLabel: true,
+      outcome: "running",
+      label: oneLineRaw,
+      isProseLabel: false,
+      exitBadge: null,
     };
   }
-  if (cmdEv.status === "in_progress" || cmdEv.exit_code === null) {
-    return { semantic: "exec", label: raw, isProseLabel: false };
+
+  const exitCode = cmdEv.exit_code;
+
+  // 1. 识别检索无匹配 / 差异探测等预期非零退出码（exit=1），归为正常探索完成
+  if (typeof exitCode === "number" && exitCode !== 0) {
+    const benignKind = detectBenignNonZeroKind(raw, exitCode, cmdEv.output || "");
+    if (benignKind === "search_nomatch") {
+      const hasEarlierClauses = /(?:\r?\n|;|&&)/.test(raw);
+      return {
+        semantic: "search",
+        outcome: "benign_probe",
+        label: hasEarlierClauses
+          ? `已读取并搜索（无匹配：${oneLineRaw}）`
+          : `已搜索（无匹配：${oneLineRaw}）`,
+        isProseLabel: true,
+        exitBadge: null,
+      };
+    }
+    if (benignKind === "diff_or_test_check") {
+      return {
+        semantic: "search",
+        outcome: "benign_probe",
+        label: `已检查条件（${oneLineRaw}）`,
+        isProseLabel: true,
+        exitBadge: null,
+      };
+    }
+
+    // 2. 区分真正导致任务终止的错误命令 vs 已被后续步骤接住的过程调试命令
+    const isHardFailure = runStatus === "error" && isLastCommandInFailedRun;
+    return {
+      semantic: "exec",
+      outcome: isHardFailure ? "failed" : "nonzero",
+      label: oneLineRaw,
+      isProseLabel: false,
+      exitBadge: `exit ${exitCode}`,
+    };
   }
 
-  // Strip simple leading "cd ... && " or "pwd && " for classification
-  const trimmed = raw.replace(/^(?:pwd|cd\s+\S+)\s*(?:&&|;)\s*/i, "").trim();
-
-  // Read-like commands (cat, head, tail, sed -n) without pipes/redirects
+  // 3. exit_code === 0 的常规读取、列目录、搜索与执行命令
+  const trimmed = stripEnvAndWrapperPrefix(oneLineRaw);
   if (!/[|>;]/.test(trimmed)) {
     const readMatch = trimmed.match(/^(?:cat|head|tail|nl|bat)\s+(?:-\S+\s+)*(.+)$/);
     if (readMatch) {
       const target = readMatch[1].trim();
       const parts = target.split(/\s+/);
       if (parts.length <= 2) {
-        return { semantic: "read", label: `已读取 ${target}`, isProseLabel: true };
+        return {
+          semantic: "read",
+          outcome: "ok",
+          label: `已读取 ${target}`,
+          isProseLabel: true,
+          exitBadge: null,
+        };
       }
       return {
         semantic: "read",
+        outcome: "ok",
         label: `已读取 ${parts[0]} 等 ${parts.length} 个文件`,
         isProseLabel: true,
+        exitBadge: null,
       };
     }
     if (/^sed\s+-n\s+/.test(trimmed)) {
       const parts = trimmed.split(/\s+/);
       const last = parts[parts.length - 1] || "";
       if (last && !last.startsWith("-")) {
-        return { semantic: "read", label: `已读取 ${last}`, isProseLabel: true };
+        return {
+          semantic: "read",
+          outcome: "ok",
+          label: `已读取 ${last}`,
+          isProseLabel: true,
+          exitBadge: null,
+        };
       }
     }
     if (/^(?:rg\s+--files|find\s+|ls\b|tree\b)/.test(trimmed)) {
-      return { semantic: "list", label: `已列出文件（${raw}）`, isProseLabel: true };
+      return {
+        semantic: "list",
+        outcome: "ok",
+        label: `已列出文件（${oneLineRaw}）`,
+        isProseLabel: true,
+        exitBadge: null,
+      };
     }
-    if (/^(?:rg|grep)\s+/.test(trimmed)) {
-      return { semantic: "search", label: `已搜索（${raw}）`, isProseLabel: true };
+    if (/^(?:rg|grep|egrep|fgrep|git\s+grep)\s+/.test(trimmed)) {
+      return {
+        semantic: "search",
+        outcome: "ok",
+        label: `已搜索（${oneLineRaw}）`,
+        isProseLabel: true,
+        exitBadge: null,
+      };
     }
   }
 
-  return { semantic: "exec", label: raw, isProseLabel: false };
+  return {
+    semantic: "exec",
+    outcome: "ok",
+    label: oneLineRaw,
+    isProseLabel: false,
+    exitBadge: null,
+  };
+}
+
+function isTransientWarningMessage(msg: string, evKind: string, runStatus: RunStatus): boolean {
+  if (evKind === "warning") return true;
+  if (/^Reconnecting\.\.\./i.test(msg.trim())) return true;
+  // 若整次运行已成功完成（done），中间捕获的 router/apply_patch 重试日志按温和提示展示
+  if (runStatus === "done") return true;
+  return false;
+}
+
+function findLastFailedCommandId(events: TimelineEvent[]): string | null {
+  for (let i = events.length - 1; i >= 0; i--) {
+    const ev = events[i];
+    if (ev.kind === "command") {
+      const cmdEv = ev as CommandEvent;
+      if (typeof cmdEv.exit_code === "number" && cmdEv.exit_code !== 0) {
+        const benign = detectBenignNonZeroKind(
+          cmdEv.display_command || cmdEv.command || "",
+          cmdEv.exit_code,
+          cmdEv.output || "",
+        );
+        if (!benign) {
+          return cmdEv.item_id || `seq_${cmdEv.seq}`;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function findLatestEventItemId(events: TimelineEvent[]): string | null {
+  if (events.length === 0) return null;
+  const last = events[events.length - 1];
+  if (last.kind === "command") {
+    return (last as CommandEvent).item_id || `seq_${last.seq}`;
+  }
+  return null;
 }
 
 function buildTimelineBlocks(events: TimelineEvent[]): TimelineBlock[] {
@@ -280,24 +438,33 @@ function buildTimelineBlocks(events: TimelineEvent[]): TimelineBlock[] {
   return blocks;
 }
 
-function summarizeGroup(events: TimelineEvent[]): { icon: string; title: string; hasRunning: boolean } {
+function summarizeGroup(
+  events: TimelineEvent[],
+  runStatus: RunStatus,
+  lastFailedCmdId: string | null,
+): { icon: string; title: string; hasRunning: boolean } {
   let reads = 0;
   let lists = 0;
   let searches = 0;
   let execs = 0;
   let fileEdits = 0;
-  let failures = 0;
+  let hardFailures = 0;
+  let stepProbes = 0;
   let hasRunning = false;
 
   for (const ev of events) {
     if (ev.kind === "command") {
       const cmdEv = ev as CommandEvent;
-      if (cmdEv.status === "in_progress" || cmdEv.exit_code === null) {
+      const cid = cmdEv.item_id || `seq_${cmdEv.seq}`;
+      const cls = classifyCommand(cmdEv, runStatus, cid === lastFailedCmdId);
+      if (cls.outcome === "running") {
         hasRunning = true;
-      } else if (typeof cmdEv.exit_code === "number" && cmdEv.exit_code !== 0) {
-        failures += 1;
+      } else if (cls.outcome === "failed") {
+        hardFailures += 1;
+      } else if (cls.outcome === "nonzero") {
+        stepProbes += 1;
       }
-      const cls = classifyCommand(cmdEv);
+
       if (cls.semantic === "read") reads += 1;
       else if (cls.semantic === "list") lists += 1;
       else if (cls.semantic === "search") searches += 1;
@@ -305,7 +472,10 @@ function summarizeGroup(events: TimelineEvent[]): { icon: string; title: string;
     } else if (ev.kind === "file_change") {
       fileEdits += (ev as FileChangeEvent).changes?.length || 1;
     } else if (ev.kind === "error") {
-      failures += 1;
+      const msg = String((ev as ErrorEvent).message || (ev as ErrorEvent).text || "");
+      if (!isTransientWarningMessage(msg, ev.kind, runStatus)) {
+        hardFailures += 1;
+      }
     }
   }
 
@@ -332,8 +502,11 @@ function summarizeGroup(events: TimelineEvent[]): { icon: string; title: string;
   } else if (exploreParts.length > 0 && execs === 0 && fileEdits === 0) {
     title = `已探索（${exploreParts.join(" · ")}）`;
   }
-  if (failures > 0) {
-    title += ` · ${failures} 项失败`;
+
+  if (hardFailures > 0) {
+    title += ` · ${hardFailures} 项失败`;
+  } else if (stepProbes > 0 && runStatus === "running") {
+    title += ` · 含 ${stepProbes} 次过程自检`;
   }
 
   return { icon, title, hasRunning };
@@ -348,17 +521,11 @@ function applyIncomingEvents(events: TimelineEvent[]): void {
     if (itemId && itemIndexById.has(itemId)) {
       const idx = itemIndexById.get(itemId)!;
       timelineEntries[idx] = ev;
-      if (ev.kind === "command" && typeof ev.exit_code === "number" && ev.exit_code !== 0) {
-        expandedCmdIds.add(itemId);
-      }
     } else {
       const idx = timelineEntries.length;
       timelineEntries.push(ev);
       if (itemId) {
         itemIndexById.set(itemId, idx);
-        if (ev.kind === "command" && typeof ev.exit_code === "number" && ev.exit_code !== 0) {
-          expandedCmdIds.add(itemId);
-        }
       }
     }
   }
@@ -369,7 +536,7 @@ function resetRunTimeline(run: RunSnapshot): void {
   activeRunId = run.run_id;
   timelineEntries = [];
   itemIndexById = new Map();
-  expandedCmdIds = new Set();
+  cmdOpenOverrides = new Map();
   groupOpenOverrides = new Map();
   traceExpanded = true;
   promptExpanded = false;
@@ -502,7 +669,7 @@ async function selectRun(runId: string): Promise<void> {
   activeRunId = runId;
   timelineEntries = [];
   itemIndexById = new Map();
-  expandedCmdIds = new Set();
+  cmdOpenOverrides = new Map();
   groupOpenOverrides = new Map();
   latestSeq = 0;
   try {
@@ -548,16 +715,29 @@ function renderKindTag(kind: string): string {
   return `<span class="kind-update">M</span>`;
 }
 
-function renderStepEvent(ev: TimelineEvent, idx: number, cwd: string): string {
+function renderStepEvent(
+  ev: TimelineEvent,
+  idx: number,
+  cwd: string,
+  runStatus: RunStatus,
+  lastFailedCmdId: string | null,
+  latestItemId: string | null,
+): string {
   if (ev.kind === "command") {
     const cmdEv = ev as CommandEvent;
-    const id = cmdEv.item_id || `cmd_${idx}`;
-    const expanded = expandedCmdIds.has(id);
-    const isRunning = cmdEv.status === "in_progress" || cmdEv.exit_code === null;
-    const isFailed = typeof cmdEv.exit_code === "number" && cmdEv.exit_code !== 0;
-    const cls = classifyCommand(cmdEv);
+    const id = cmdEv.item_id || `seq_${cmdEv.seq || idx}`;
+    const cls = classifyCommand(cmdEv, runStatus, id === lastFailedCmdId);
 
-    const rowClass = `step-row${isFailed ? " is-failed" : ""}${isRunning ? " is-running" : ""}`;
+    // 默认展开规则：仅对真正导致整次任务失败的命令，或正在运行中恰好处于最新一步的非零自检展开
+    const defaultExpanded =
+      cls.outcome === "failed" ||
+      (cls.outcome === "nonzero" && runStatus === "running" && id === latestItemId);
+    const expanded = cmdOpenOverrides.has(id) ? cmdOpenOverrides.get(id)! : defaultExpanded;
+
+    const rowClass = `step-row${cls.outcome === "failed" ? " is-failed" : ""}${
+      cls.outcome === "nonzero" ? " is-nonzero" : ""
+    }${cls.outcome === "running" ? " is-running" : ""}`;
+
     const leadIcon =
       cls.semantic === "read"
         ? ICONS.doc
@@ -566,10 +746,14 @@ function renderStepEvent(ev: TimelineEvent, idx: number, cwd: string): string {
           : cls.semantic === "search"
             ? ICONS.search
             : ICONS.terminal;
-    const runningDot = isRunning
-      ? `<span class="dot pulse" style="color:var(--color-text-info,#58a6ff)"></span>`
-      : "";
+    const runningDot =
+      cls.outcome === "running"
+        ? `<span class="dot pulse" style="color:var(--color-text-info,#58a6ff)"></span>`
+        : "";
     const labelClass = `step-label${cls.isProseLabel ? " is-prose-label" : ""}`;
+    const badgeHtml = cls.exitBadge
+      ? `<span class="cmd-exit-pill${cls.outcome === "failed" ? " is-hard-fail" : ""}">${escapeHtml(cls.exitBadge)}</span>`
+      : "";
     const outputBody = cmdEv.output
       ? `$ ${cmdEv.command}\n\n${cmdEv.output}`
       : `$ ${cmdEv.command}`;
@@ -578,8 +762,8 @@ function renderStepEvent(ev: TimelineEvent, idx: number, cwd: string): string {
       : "";
 
     return `<div class="step-item">
-      <button class="${rowClass}" data-toggle-cmd="${escapeHtml(id)}" title="${escapeHtml(cmdEv.command)}">
-        ${leadIcon}${runningDot}<span class="${labelClass}">${escapeHtml(cls.label)}</span>
+      <button class="${rowClass}" data-toggle-cmd="${escapeHtml(id)}" data-current-open="${expanded ? "1" : "0"}" title="${escapeHtml(cmdEv.command)}">
+        ${leadIcon}${runningDot}<span class="${labelClass}">${escapeHtml(cls.label)}</span>${badgeHtml}
       </button>
       ${outputHtml}
     </div>`;
@@ -596,9 +780,12 @@ function renderStepEvent(ev: TimelineEvent, idx: number, cwd: string): string {
     return `<div class="file-row">${chips}</div>`;
   }
 
-  if (ev.kind === "error" || ev.kind === "log") {
-    const msg = String((ev as ErrorEvent).message || (ev as ErrorEvent).text || "");
-    return `<div class="log-error">${escapeHtml(msg)}</div>`;
+  if (ev.kind === "error" || ev.kind === "log" || ev.kind === "warning") {
+    const msg = String((ev as ErrorEvent).message || (ev as ErrorEvent).text || "").trim();
+    if (!msg) return "";
+    const isMild = isTransientWarningMessage(msg, ev.kind, runStatus);
+    const boxCls = isMild ? "log-warn" : "log-error";
+    return `<div class="${boxCls}">${escapeHtml(msg)}</div>`;
   }
 
   return "";
@@ -701,21 +888,26 @@ function render(): void {
     run.status === "running"
       ? `运行中 ${formatDuration(elapsedSec)}`
       : run.status === "done"
-        ? `用时 ${formatDuration(elapsedSec)}`
+        ? `已完成 (${formatDuration(elapsedSec)})`
         : run.status === "cancelled"
-          ? `已取消 (${formatDuration(elapsedSec)})`
+          ? `已停止 (${formatDuration(elapsedSec)})`
           : `执行失败 (${formatDuration(elapsedSec)})`;
 
   const statusDot =
     run.status === "running"
       ? `<span class="dot pulse" style="color:var(--color-text-info,#58a6ff)"></span>`
-      : "";
+      : run.status === "done"
+        ? `<span class="dot" style="color:var(--color-text-success,#3fb950)"></span>`
+        : "";
 
   const metaParts: string[] = [];
   if (run.source === "cli") metaParts.push("CLI");
   if (run.model) metaParts.push(run.model);
   metaParts.push(`${run.mode} · ${run.config_mode}`);
   if (run.worktree?.branch) metaParts.push(run.worktree.branch);
+  if (Array.isArray(run.touched_files) && run.touched_files.length > 0) {
+    metaParts.push(`${run.touched_files.length} 个变更文件`);
+  }
   const tokenText = formatTokensCompact(run.usage, run.tokens_used);
   if (tokenText) metaParts.push(tokenText);
 
@@ -732,6 +924,8 @@ function render(): void {
     ? `<div class="prompt-strip${promptExpanded ? " expanded" : ""}" id="prompt-toggle" title="点击展开/收起任务指令">${promptExpanded ? ICONS.chevronDown : ICONS.chevron}<span class="prompt-strip-text">${escapeHtml(run.prompt_preview)}</span></div>`
     : "";
 
+  const lastFailedCmdId = run.status === "error" ? findLastFailedCommandId(timelineEntries) : null;
+  const latestItemId = findLatestEventItemId(timelineEntries);
   const blocks = buildTimelineBlocks(timelineEntries);
   const lastGroupIdx = (() => {
     for (let i = blocks.length - 1; i >= 0; i--) {
@@ -749,7 +943,11 @@ function render(): void {
               return `<div class="commentary">${formatInlineMarkdown(blk.text)}</div>`;
             }
 
-            const { icon, title, hasRunning } = summarizeGroup(blk.events);
+            const { icon, title, hasRunning } = summarizeGroup(
+              blk.events,
+              run.status,
+              lastFailedCmdId,
+            );
             const isLastGroup = bIdx === lastGroupIdx;
             const defaultOpen =
               hasRunning || isLastGroup || blk.events.length <= 4;
@@ -759,7 +957,16 @@ function render(): void {
 
             const innerHtml = isOpen
               ? `<div class="group-rail">${blk.events
-                  .map((ev, eIdx) => renderStepEvent(ev, eIdx, run.cwd))
+                  .map((ev, eIdx) =>
+                    renderStepEvent(
+                      ev,
+                      eIdx,
+                      run.cwd,
+                      run.status,
+                      lastFailedCmdId,
+                      latestItemId,
+                    ),
+                  )
                   .join("")}</div>`
               : "";
 
@@ -854,12 +1061,9 @@ function bindInteractions(): void {
   document.querySelectorAll<HTMLElement>("[data-toggle-cmd]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const id = btn.getAttribute("data-toggle-cmd");
+      const curOpen = btn.getAttribute("data-current-open") === "1";
       if (!id) return;
-      if (expandedCmdIds.has(id)) {
-        expandedCmdIds.delete(id);
-      } else {
-        expandedCmdIds.add(id);
-      }
+      cmdOpenOverrides.set(id, !curOpen);
       render();
     });
   });

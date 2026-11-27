@@ -2,46 +2,38 @@
 name: codex-worker
 description: >-
   Delegate bounded coding, debugging, or refactoring tasks to OpenAI Codex CLI (GPT)
-  using whitelist config isolation, strict sandbox controls, live stderr progress streaming,
-  optional Git worktree isolation, and structured JSON handoffs. Trigger when the user asks
-  to delegate implementation or debugging work to Codex / GPT.
+  using whitelist config isolation, activity-aware full-loop execution, drift probes,
+  optional Git worktree isolation, and structured JSON handoffs. Trigger when the user
+  asks to delegate implementation or debugging work to Codex / GPT.
 ---
 
 # Codex Worker Delegation Skill
 
-Use this skill when Antigravity acts as the **orchestrator, code reviewer, and final verifier**, and delegates bounded execution tasks to OpenAI Codex CLI (`codex`).
+Use this skill when Antigravity acts as the **orchestrator, drift supervisor, code reviewer, and final verifier**, and delegates bounded execution tasks to OpenAI Codex CLI (`codex`).
 
 ## Core Architecture & Responsibilities
 
 1. **Prefer MCP App tools whenever available**:
-   - If the `codex-in-anti_codex_worker` MCP tools (`start_codex_task` + `wait_codex_task`) are present in your tool list, **always use them first** instead of running `codex_run.py` via shell so the user sees the live inline Codex process viewer.
+   - If the `codex-in-anti_codex_worker` MCP tools (`start_codex_task`, `wait_codex_task`, `probe_codex_task`, `stop_codex_task`) are present in your tool list, always use them first instead of running `codex_run.py` via shell so the user sees the live inline Codex process viewer.
+   - `wait_codex_task` uses safe `<=120s` polling slices (default `90s`) and returns a compact non-error `[CODEX_IN_PROGRESS]` pulse while Codex is actively working; repeat `wait_codex_task` until completion, and use `probe_codex_task(run_id, allowed_paths=[...])` to monitor progress and scope drift.
    - Fall back to `codex_run.py` via shell only when the MCP server is unavailable, in terminal-only workflows, or when running `doctor`.
-   - CLI runs via `codex_run.py` automatically stream live state to the shared Codex Worker MCP panel directory (pass `--no-panel-sync` to opt out).
-2. **Main agent owns orchestration, Code Review, and final verification**:
-   - Antigravity designs the task, reviews diffs, performs Code Review, and verifies tests/checks before reporting completion.
-   - Codex CLI acts strictly as an isolated, bounded execution worker (`exec` / `resume`), not as an autonomous reviewer replacing the main agent.
-3. **Always invoke the wrapper script when using CLI**: Use `~/.gemini/config/skills/codex-worker/scripts/codex_run.py` instead of raw `codex exec`. It automatically:
-   - locates `codex` across macOS, Linux, and Windows (including non-login shells);
-   - runs in **`isolated` whitelist mode** by default (`--ignore-user-config`), preserving `$CODEX_HOME/auth.json` and extracting only `model`, `model_provider`, provider settings, reasoning effort, and proxy env settings—eliminating 100% of desktop plugins, MCPs, hooks, memories, and chronicle overhead;
-   - streams live execution milestones (`session=...`, `run: ...`, `done (exit=...)`, `turn done (...)`) to `stderr` via `--json` while keeping `stdout` pure JSON;
-   - enforces explicit sandbox boundaries (`workspace-write` or `read-only`) and adds `--skip-git-repo-check` outside Git repos;
-   - enforces structured JSON delivery via `~/.gemini/config/skills/codex-worker/resources/handoff_schema.json`.
-3. **Give each file one writer**: Never edit the same files concurrently while Codex is running on them. For parallel tasks in a Git repo, pass `--worktree`.
+2. **Guarantee full engineering-loop closure**:
+   - Both MCP and `codex_run.py` run with an activity-aware watchdog (`--idle-timeout 900`, zero-output deadlock detection) rather than short wall-clock cutoffs, allowing Codex to complete coding, unit tests, lint checks, edge-case fixes, and structured handoffs without mid-test termination.
+   - Sessions persist on disk by default (`--persist`), so follow-up `resume` calls with `session_id` retain full reasoning context.
+3. **Always use `isolated` whitelist mode by default**:
+   - `~/.gemini/config/skills/codex-worker/scripts/codex_run.py` defaults to `--config-mode isolated` (`--ignore-user-config`), extracting `model`, `model_provider`, `model_catalog_json`, `model_context_window`, `service_tier`, `features.fast_mode`, reasoning effort, provider credentials, and shell env policy while ignoring desktop plugins, MCPs, hooks, memories, and chronicle.
+4. **Give each file one writer**:
+   - Never edit the same files concurrently while Codex is running on them. For parallel tasks in a Git repo, pass `worktree` / `--worktree`.
 
-## When to Delegate vs. Handle Directly
-
-- **Delegate to Codex (`exec`)**: Self-contained module implementation, boilerplate/script generation, targeted bug fixes with clear repro steps, or parallelizable tasks using `--worktree`.
-- **Handle directly (Antigravity)**: Code Review, architectural decisions, trivial 1-2 line edits, quick file reads, or tasks requiring Antigravity-only tools (browser, MCP sidecars, user Q&A).
-
-## Standard Commands
+## Standard CLI Commands (Fallback & Doctor)
 
 ### 0. Health Check (`doctor`)
-Verify `codex` CLI, login auth, config parsing, schema validity, and `git` availability:
+Verify `codex` CLI, auth (`auth.json` or custom provider token), config parsing, schema validity, and `git` availability:
 ```bash
 python3 ~/.gemini/config/skills/codex-worker/scripts/codex_run.py doctor
 ```
 
-### 1. Single-Shot Implementation Task (Default: `isolated` + `workspace-write` + `--ephemeral`)
+### 1. Bounded Implementation Task (Default: `isolated` + `workspace-write` + `--persist` + `--idle-timeout 900`)
 ```bash
 python3 ~/.gemini/config/skills/codex-worker/scripts/codex_run.py exec \
   -C "<workdir>" \
@@ -49,24 +41,14 @@ python3 ~/.gemini/config/skills/codex-worker/scripts/codex_run.py exec \
 ```
 
 ### 2. Parallel / Clean-Tree Execution with Git Worktree (`--worktree`)
-Runs Codex in a fresh isolated Git worktree (`$TMPDIR/codex-worktrees/<name>`) on a new branch `codex/<name>` from `HEAD`, leaving your main working tree untouched:
 ```bash
 python3 ~/.gemini/config/skills/codex-worker/scripts/codex_run.py exec \
   -C "<git-repo>" \
   --worktree feat-module \
   --prompt "Implement module X and run unit tests."
 ```
-The output JSON includes `worktree.path`, `worktree.branch`, and `worktree.cleanup_command`. Review the diff on that branch before merging or cherry-picking.
 
-### 3. Multi-Turn Task (Persist Session & Resume)
-Start with `--persist` so `session_id` is saved:
-```bash
-python3 ~/.gemini/config/skills/codex-worker/scripts/codex_run.py exec \
-  -C "<workdir>" \
-  --persist \
-  --prompt "<initial task>"
-```
-Follow up on the same session using the returned `session_id`:
+### 3. Multi-Turn Follow-Up (`resume`)
 ```bash
 python3 ~/.gemini/config/skills/codex-worker/scripts/codex_run.py resume \
   -C "<workdir>" \
@@ -82,25 +64,8 @@ python3 ~/.gemini/config/skills/codex-worker/scripts/codex_run.py exec \
   --prompt "Investigate ... and list root causes without modifying files."
 ```
 
-### 5. Tuning Model, Config Mode, and Scope
-- Switch config isolation mode: `--config-mode isolated|profile|inherit` (default: `isolated`)
-- Switch model: `-m <model_name>`
-- Adjust reasoning effort: `--effort low|medium|high`
-- Grant extra writable directory: `--add-dir <dir>`
-- Suppress live stderr milestones: `--quiet`
-- Disable syncing CLI progress to the MCP panel: `--no-panel-sync`
-- Long prompt from file: `--prompt-file <path>`
+## Prompting & Post-Run Review Checklist
 
-## Prompting Checklist (Before Delegating)
-
-Every delegation prompt should state:
-1. **Goal**: Exact deliverable.
-2. **Scope**: Files/directories allowed to modify (and what NOT to touch).
-3. **Context**: Key conventions, constraints, or error logs (avoid pasting entire files Codex can read itself).
-4. **Verification**: Exact test/build/lint commands Codex must run before finishing.
-
-## Post-Run Verification & Review Checklist (Main Agent)
-
-1. Inspect the JSON summary printed by `codex_run.py`: `ok`, `result.status`, `result.changed_files`, `result.verification`, `result.risks`, `tokens_used`, `usage`, and `log_file`.
-2. If `ok` is `false` or `result.status != "done"`, inspect `log_file` before deciding whether to `resume` or take over directly.
-3. **Always review changes yourself**: Run `git diff` (or `read_file` on changed files / worktree diff) and re-run key verification checks before reporting completion to the user.
+1. State exact **Goal**, authorized file **Scope**, key **Context**, and concrete **Verification** commands in every delegation prompt.
+2. While running via MCP, use `probe_codex_task(run_id, allowed_paths=[...])` to verify Codex stays on track and inside authorized paths; call `stop_codex_task` immediately if out-of-scope drift occurs.
+3. After completion, inspect `result.status`, `result.changed_files`, `result.verification`, and `result.risks`, then review `git diff` and re-run critical checks yourself before reporting completion.

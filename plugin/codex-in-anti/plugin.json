@@ -1,7 +1,7 @@
 {
   "name": "codex-in-anti",
   "displayName": "Codex Worker",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Run OpenAI Codex CLI (GPT) as a whitelist-isolated worker with a live native-style process viewer inside Antigravity.",
   "logo": "assets/logo.svg",
   "repository": "https://github.com/Silhouette-my/codex-in-anti",

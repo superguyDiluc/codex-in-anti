@@ -11,6 +11,7 @@ const result = await esbuild.build({
   bundle: true,
   minify: true,
   format: "esm",
+  charset: "utf8",
   target: ["es2020"],
   write: false,
 });

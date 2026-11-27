@@ -4,12 +4,14 @@
 Features:
 - Resolves the `codex` binary across macOS, Linux, and Windows (including non-login shells).
 - Whitelist-isolated config mode (`--config-mode isolated`, default) via `--ignore-user-config`:
-  keeps `$CODEX_HOME/auth.json` and extracts only model, provider, reasoning, and proxy settings
-  without loading desktop plugins, MCP servers, hooks, memories, or chronicle.
+  keeps `$CODEX_HOME/auth.json` and extracts model, catalog, context window, provider, reasoning,
+  service tier, fast mode, and proxy settings without loading desktop plugins, MCP servers, hooks,
+  memories, or chronicle.
+- Activity-aware watchdog (`--idle-timeout`, default 900s) without premature wall-clock truncation,
+  ensuring Codex completes coding, test verification, and structured JSON handoffs end-to-end.
 - Streams real-time progress milestones to stderr from `codex exec --json` while keeping stdout pure JSON.
 - Supports isolated Git worktrees (`--worktree [NAME]`) for safe parallel workers.
-- Enforces explicit sandbox mode (`workspace-write` or `read-only`) and structured JSON handoffs.
-- Provides a built-in `doctor` subcommand to validate local prerequisites before running tasks.
+- Provides a built-in `doctor` subcommand supporting both `auth.json` and custom provider tokens.
 """
 
 from __future__ import annotations
@@ -43,6 +45,7 @@ DEFAULT_SCHEMA = (
 )
 DEFAULT_LOG_ROOT = Path(tempfile.gettempdir()) / "codex-worker-runs"
 DEFAULT_WORKTREE_ROOT = Path(tempfile.gettempdir()) / "codex-worktrees"
+DEFAULT_IDLE_TIMEOUT_SEC = 900
 
 SHELL_WRAPPER_RE = re.compile(
     r"^(?:/opt/homebrew/bin/bash|/bin/bash|/bin/zsh|/usr/bin/env\s+\w+|bash|zsh)\s+-(?:l?c)\s+(.*)$",
@@ -54,8 +57,9 @@ DEFAULT_DEVELOPER_INSTRUCTIONS = (
     "Execute the bounded task directly and thoroughly within the workspace. "
     "Do not spawn subagents, do not ask interactive follow-up questions, and do not modify "
     "files outside the requested scope. Run concrete verification commands (tests, linters, "
-    "or scripts) for every change when possible. Report concise, factual results: changed "
-    "file paths, exact verification commands and outcomes, and any remaining risks or blockers."
+    "or scripts) and fix any regressions before finishing so the engineering loop closes cleanly. "
+    "Report concise, factual results: changed file paths, exact verification commands and outcomes, "
+    "and any remaining risks or blockers."
 )
 
 SENSITIVE_KEY_PATTERN = re.compile(
@@ -131,6 +135,40 @@ def build_exec_env() -> dict[str, str]:
             path_parts.insert(0, prefix)
     env["PATH"] = os.pathsep.join(path_parts)
     return env
+
+
+def detect_host_python_hint() -> str | None:
+    """若宿主机仅有 `python3` 而无裸 `python`，返回明确提示以避免子命令 exit=127 试探损耗。"""
+    if os.name == "nt":
+        return None
+    env = build_exec_env()
+    search_path = env.get("PATH")
+    has_python = shutil.which("python", path=search_path) is not None
+    has_python3 = shutil.which("python3", path=search_path) is not None
+    if not has_python and has_python3:
+        return (
+            "Host environment note: bare `python` is unavailable on PATH; "
+            "invoke `python3` directly (or use an explicit virtualenv binary path)."
+        )
+    return None
+
+
+def has_session_rollout(codex_home: Path, session_id: str) -> bool:
+    """检查目标 `session_id` 是否有已持久化的 rollout 文件，避免恢复临时会话直接崩溃。"""
+    sid = session_id.strip()
+    if not sid or not re.fullmatch(r"[A-Za-z0-9_-]+", sid):
+        return False
+    for subdir in ("sessions", "archived_sessions"):
+        root = codex_home / subdir
+        if not root.is_dir():
+            continue
+        try:
+            for match in root.rglob(f"*{sid}*.jsonl"):
+                if match.is_file():
+                    return True
+        except OSError:
+            continue
+    return False
 
 
 def run_git(cwd: Path, args: list[str], timeout: int = 10) -> subprocess.CompletedProcess[str]:
@@ -261,17 +299,26 @@ def collect_isolated_overrides(
 
     overrides: dict[str, Any] = {}
 
-    # 1. Scalar fields whitelisted from base config.toml
-    for key in ("model", "model_provider"):
+    # 1. 从基础 config.toml 提取核心模型与上下文窗口配置
+    for key in (
+        "model",
+        "model_provider",
+        "model_catalog_json",
+        "model_context_window",
+        "service_tier",
+    ):
         val = base_cfg.get(key)
         if isinstance(val, (str, bool, int, float)):
             overrides[key] = val
 
-    # 2. Overrides whitelisted from worker.config.toml
+    # 2. 从 worker.config.toml 提取工作进程覆盖配置
     for key in (
         "model",
         "model_provider",
+        "model_catalog_json",
+        "model_context_window",
         "model_reasoning_effort",
+        "service_tier",
         "personality",
         "tool_output_token_limit",
         "developer_instructions",
@@ -280,21 +327,29 @@ def collect_isolated_overrides(
         if isinstance(val, (str, bool, int, float)):
             overrides[key] = val
 
-    # 3. Safe non-interactive worker defaults
+    for cfg in (base_cfg, worker_cfg):
+        feats = cfg.get("features")
+        if isinstance(feats, dict) and isinstance(feats.get("fast_mode"), bool):
+            overrides["features.fast_mode"] = feats["fast_mode"]
+
+    # 3. 非交互工作进程安全默认值与宿主机解释器提示
     overrides["approval_policy"] = "never"
     overrides["suppress_unstable_features_warning"] = True
-    if "developer_instructions" not in overrides:
-        overrides["developer_instructions"] = DEFAULT_DEVELOPER_INSTRUCTIONS
+    dev_inst = str(overrides.get("developer_instructions") or DEFAULT_DEVELOPER_INSTRUCTIONS).strip()
+    py_hint = detect_host_python_hint()
+    if py_hint and "python3" not in dev_inst:
+        dev_inst = f"{dev_inst}\n{py_hint}"
+    overrides["developer_instructions"] = dev_inst
 
-    # Apply explicit CLI overrides for provider selection accuracy
     if cli_model:
         overrides["model"] = cli_model
     if cli_effort:
         overrides["model_reasoning_effort"] = cli_effort
 
-    # 4. Active model provider table (only scalar settings)
+    # 4. 当前激活的 model_provider 表标量字段
     active_provider = overrides.get("model_provider")
     provider_keys: list[str] = []
+    has_provider_auth = False
     if isinstance(active_provider, str) and active_provider:
         base_providers = base_cfg.get("model_providers", {})
         worker_providers = worker_cfg.get("model_providers", {})
@@ -312,8 +367,12 @@ def collect_isolated_overrides(
                 dotted = f"{p_prefix}.{to_toml_key(p_key)}"
                 overrides[dotted] = p_val
                 provider_keys.append(p_key)
+                if p_key == "experimental_bearer_token" and isinstance(p_val, str) and p_val.strip():
+                    has_provider_auth = True
+                elif p_key == "env_key" and isinstance(p_val, str) and os.environ.get(p_val.strip()):
+                    has_provider_auth = True
 
-    # 5. Shell environment policy (inherit + proxy/env `set` scalars)
+    # 5. Shell 环境变量透传与编码策略
     env_policy_keys: list[str] = []
     for cfg in (base_cfg, worker_cfg):
         policy = cfg.get("shell_environment_policy")
@@ -334,6 +393,7 @@ def collect_isolated_overrides(
         "model": overrides.get("model"),
         "model_provider": active_provider,
         "provider_keys": provider_keys,
+        "has_provider_auth": has_provider_auth,
         "env_set_keys": env_policy_keys,
         "whitelisted_keys": list(overrides.keys()),
     }
@@ -399,6 +459,15 @@ def is_structured_handoff_text(text: str) -> bool:
     return isinstance(obj, dict) and {"status", "summary", "changed_files"}.issubset(obj.keys())
 
 
+def normalize_rel_path(raw_path: str, cwd: str) -> str:
+    """将文件路径规范化为相对工作目录的短路径，便于探针和面板比对修改范围。"""
+    norm_file = raw_path.replace("\\", "/").strip()
+    norm_cwd = cwd.replace("\\", "/").rstrip("/")
+    if norm_cwd and norm_file.startswith(norm_cwd + "/"):
+        return norm_file[len(norm_cwd) + 1 :]
+    return norm_file
+
+
 def get_shared_runs_dir() -> Path:
     """Resolve the shared runs directory read by the Codex Worker MCP panel."""
     env_dir = os.environ.get("CODEX_WORKER_DATA_DIR")
@@ -416,6 +485,7 @@ class PanelStateSyncer:
         self.started_at = float(meta.get("started_at") or time.time())
         self.events: list[dict[str, Any]] = []
         self.seq = 0
+        self.touched_files: list[str] = []
         self.state: dict[str, Any] = {
             "run_id": self.run_id,
             "source": "cli",
@@ -429,13 +499,16 @@ class PanelStateSyncer:
             "effort": meta.get("effort"),
             "prompt_preview": str(meta.get("prompt") or "")[:180],
             "started_at": self.started_at,
+            "last_activity_at": self.started_at,
             "finished_at": None,
             "elapsed_sec": 0.0,
+            "idle_sec": 0.0,
             "duration_sec": None,
             "exit_code": None,
             "session_id": None,
             "tokens_used": None,
             "usage": None,
+            "touched_files": [],
             "worktree": meta.get("worktree"),
             "result": None,
             "error": None,
@@ -443,11 +516,27 @@ class PanelStateSyncer:
             "output_file": meta.get("output_file"),
         }
 
+    def touch(self) -> None:
+        now = time.time()
+        self.state["last_activity_at"] = now
+        self.state["idle_sec"] = 0.0
+
+    def record_files(self, changes: list[dict[str, str]]) -> None:
+        cwd_str = str(self.state.get("cwd") or "")
+        for item in changes:
+            rel = normalize_rel_path(item.get("path") or "", cwd_str)
+            if rel and rel not in self.touched_files:
+                self.touched_files.append(rel)
+        self.state["touched_files"] = list(self.touched_files)
+
     def write(self) -> None:
         try:
             self.state_path.parent.mkdir(parents=True, exist_ok=True)
+            now = time.time()
             if self.state["duration_sec"] is None:
-                self.state["elapsed_sec"] = round(max(0.0, time.time() - self.started_at), 2)
+                self.state["elapsed_sec"] = round(max(0.0, now - self.started_at), 2)
+                last_act = float(self.state.get("last_activity_at") or self.started_at)
+                self.state["idle_sec"] = round(max(0.0, now - last_act), 2)
             payload = {
                 **self.state,
                 "events": self.events,
@@ -571,14 +660,19 @@ def run_codex(
     output_file: Path,
     timeout: int | None,
     *,
+    idle_timeout: int = DEFAULT_IDLE_TIMEOUT_SEC,
     quiet: bool,
     fallback_model: str | None = None,
     panel_meta: dict[str, Any] | None = None,
 ) -> dict[str, object]:
-    """Execute Codex CLI via Popen, stream milestones to stderr, and capture structured telemetry."""
+    """执行 Codex CLI，通过活跃心跳看门狗保障完整闭环，仅在真正无输出死锁或超出显式硬上限时终止。"""
     env = build_exec_env()
     start = time.monotonic()
+    last_activity = start
+    activity_lock = threading.Lock()
+    stop_watchdog = threading.Event()
     timed_out = False
+    timeout_reason = ""
     log_lines: list[str] = []
 
     syncer = PanelStateSyncer(get_shared_runs_dir(), panel_meta) if panel_meta is not None else None
@@ -595,6 +689,7 @@ def run_codex(
 
     proc = subprocess.Popen(
         cmd,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -607,24 +702,47 @@ def run_codex(
         syncer.state["pid"] = proc.pid
         syncer.write()
 
-    def on_timeout() -> None:
-        nonlocal timed_out
-        timed_out = True
-        emit_progress(quiet, f"timeout after {timeout}s; terminating process")
-        try:
-            proc.terminate()
-        except OSError:
-            pass
+    max_wall = timeout if (timeout is not None and timeout > 0) else 0
+    max_idle = idle_timeout if idle_timeout > 0 else 0
 
-    timer: threading.Timer | None = None
-    if timeout and timeout > 0:
-        timer = threading.Timer(timeout, on_timeout)
-        timer.daemon = True
-        timer.start()
+    def watchdog_loop() -> None:
+        nonlocal timed_out, timeout_reason
+        while not stop_watchdog.wait(2.0):
+            if proc.poll() is not None:
+                return
+            now = time.monotonic()
+            with activity_lock:
+                idle_elapsed = now - last_activity
+            wall_elapsed = now - start
+
+            if max_wall > 0 and wall_elapsed >= max_wall:
+                timed_out = True
+                timeout_reason = f"Exceeded explicit max wall time of {max_wall}s"
+            elif max_idle > 0 and idle_elapsed >= max_idle:
+                timed_out = True
+                timeout_reason = f"Stalled with no output for {max_idle}s"
+
+            if timed_out:
+                emit_progress(quiet, f"{timeout_reason}; terminating process")
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+                return
+
+    watchdog_thread: threading.Thread | None = None
+    if max_wall > 0 or max_idle > 0:
+        watchdog_thread = threading.Thread(target=watchdog_loop, daemon=True)
+        watchdog_thread.start()
 
     try:
         assert proc.stdout is not None
         for raw_line in proc.stdout:
+            with activity_lock:
+                last_activity = time.monotonic()
+            if syncer is not None:
+                syncer.touch()
+
             log_lines.append(raw_line)
             stripped = raw_line.strip()
             if not stripped:
@@ -683,6 +801,7 @@ def run_codex(
                                     for c in changes
                                     if isinstance(c, dict)
                                 ]
+                                syncer.record_files(norm_changes)
                                 syncer.append_event(
                                     {
                                         "kind": "file_change",
@@ -741,15 +860,22 @@ def run_codex(
                                 syncer.write()
                     elif etype in ("error", "turn.failed"):
                         err_obj = event.get("error")
-                        msg = (
+                        msg = str(
                             event.get("message")
                             or (err_obj.get("message") if isinstance(err_obj, dict) else None)
                             or stripped
                         )
-                        emit_progress(quiet, f"error: {truncate_text(str(msg), 160)}")
+                        is_reconnect = msg.startswith("Reconnecting...")
+                        emit_progress(
+                            quiet,
+                            f"{'warning' if is_reconnect else 'error'}: {truncate_text(msg, 160)}",
+                        )
                         if syncer is not None:
-                            syncer.state["error"] = str(msg)
-                            syncer.append_event({"kind": "error", "message": str(msg)})
+                            if is_reconnect:
+                                syncer.append_event({"kind": "warning", "message": msg})
+                            else:
+                                syncer.state["error"] = msg
+                                syncer.append_event({"kind": "error", "message": msg})
                             syncer.write()
                     continue
 
@@ -768,11 +894,12 @@ def run_codex(
         else:
             proc.wait()
     finally:
-        if timer is not None:
-            timer.cancel()
+        stop_watchdog.set()
+        if proc.stdout is not None:
+            proc.stdout.close()
 
     if timed_out:
-        log_lines.append(f"\n[codex_run] Timed out after {timeout}s\n")
+        log_lines.append(f"\n[codex_run] {timeout_reason}\n")
 
     exit_code = 124 if timed_out else (proc.returncode if proc.returncode is not None else 1)
     duration_sec = round(time.monotonic() - start, 2)
@@ -815,6 +942,7 @@ def run_codex(
                 "finished_at": time.time(),
                 "duration_sec": duration_sec,
                 "elapsed_sec": duration_sec,
+                "idle_sec": 0.0,
                 "exit_code": exit_code,
                 "session_id": resolved_session,
                 "tokens_used": resolved_tokens,
@@ -824,9 +952,13 @@ def run_codex(
                     "Cancelled by user."
                     if cancelled
                     else (
-                        f"Timed out after {timeout}s"
+                        timeout_reason
                         if timed_out
-                        else (None if exit_code == 0 else (syncer.state.get("error") or f"codex exited with code {exit_code}"))
+                        else (
+                            None
+                            if exit_code == 0
+                            else (syncer.state.get("error") or f"codex exited with code {exit_code}")
+                        )
                     )
                 ),
             }
@@ -841,17 +973,20 @@ def run_codex(
         "model": resolved_model,
         "session_id": resolved_session,
         "tokens_used": resolved_tokens,
+        "touched_files": syncer.touched_files if syncer is not None else [],
         "result": parsed_result,
         "output_file": str(output_file),
         "log_file": str(log_file),
     }
+    if timed_out:
+        summary["error"] = timeout_reason
     if saw_usage:
         summary["usage"] = usage_totals
     return summary
 
 
 def run_doctor() -> int:
-    """Validate local prerequisites (Python, codex CLI, auth, configs, schema, git)."""
+    """Validate local prerequisites (Python, codex CLI, auth/provider token, configs, schema, git)."""
     codex_home = get_codex_home()
     env = build_exec_env()
     checks: dict[str, dict[str, Any]] = {}
@@ -895,19 +1030,7 @@ def run_doctor() -> int:
     if not checks["codex_bin"]["ok"]:
         all_required_ok = False
 
-    # 3. auth.json
-    auth_file = codex_home / "auth.json"
-    auth_ok = auth_file.is_file() and auth_file.stat().st_size > 0
-    checks["auth"] = {
-        "ok": auth_ok,
-        "required": True,
-        "path": str(auth_file),
-        "hint": None if auth_ok else "Run 'codex login' to authenticate.",
-    }
-    if not auth_ok:
-        all_required_ok = False
-
-    # 4. config.toml & worker.config.toml + whitelisted summary
+    # 3. config.toml & worker.config.toml + whitelisted summary
     base_cfg_path = codex_home / "config.toml"
     worker_cfg_path = codex_home / "worker.config.toml"
     _, base_err = load_toml_file(base_cfg_path)
@@ -922,13 +1045,38 @@ def run_doctor() -> int:
             whitelist_err = str(exc)
 
     config_ok = (base_err is None) and (worker_err is None) and (whitelist_err is None)
+
+    # 4. auth.json 或自定义 model_provider 令牌鉴权检查
+    auth_file = codex_home / "auth.json"
+    auth_json_ok = auth_file.is_file() and auth_file.stat().st_size > 0
+    provider_auth_ok = bool(whitelist_summary.get("has_provider_auth"))
+    env_api_key_ok = bool(os.environ.get("OPENAI_API_KEY"))
+    auth_ok = auth_json_ok or provider_auth_ok or env_api_key_ok
+    auth_mode = (
+        "auth_json"
+        if auth_json_ok
+        else ("provider_token" if provider_auth_ok else ("openai_env_key" if env_api_key_ok else "missing"))
+    )
+    checks["auth"] = {
+        "ok": auth_ok,
+        "required": True,
+        "mode": auth_mode,
+        "path": str(auth_file),
+        "hint": None if auth_ok else "Run 'codex login' or configure model_providers token in config.toml.",
+    }
+    if not auth_ok:
+        all_required_ok = False
+
+    public_whitelist = {
+        k: v for k, v in whitelist_summary.items() if k != "has_provider_auth"
+    }
     checks["config"] = {
         "ok": config_ok,
         "required": True,
         "codex_home": str(codex_home),
         "config_toml_exists": base_cfg_path.is_file(),
         "worker_config_exists": worker_cfg_path.is_file(),
-        "whitelisted_summary": whitelist_summary,
+        "whitelisted_summary": public_whitelist,
         "error": base_err or worker_err or whitelist_err,
     }
     if not config_ok:
@@ -981,7 +1129,11 @@ def run_doctor() -> int:
     return 0 if all_required_ok else 1
 
 
-def add_shared_options(parser: argparse.ArgumentParser, default_mode: str = "write") -> None:
+def add_shared_options(
+    parser: argparse.ArgumentParser,
+    default_mode: str = "write",
+    default_persist: bool = True,
+) -> None:
     """Register CLI flags shared by `exec`, `resume`, and `review`."""
     parser.add_argument("-C", "--cwd", default=".", help="Working directory for Codex.")
     parser.add_argument(
@@ -1003,8 +1155,19 @@ def add_shared_options(parser: argparse.ArgumentParser, default_mode: str = "wri
         default=None,
         help="Override model_reasoning_effort.",
     )
-    parser.add_argument(
-        "--persist", action="store_true", help="Keep session on disk (disable --ephemeral)."
+    persist_group = parser.add_mutually_exclusive_group()
+    persist_group.add_argument(
+        "--persist",
+        dest="persist",
+        action="store_true",
+        default=default_persist,
+        help="Keep session on disk so follow-up `resume` works cleanly (default).",
+    )
+    persist_group.add_argument(
+        "--ephemeral",
+        dest="persist",
+        action="store_false",
+        help="Discard session rollout on exit.",
     )
     parser.add_argument(
         "--add-dir", action="append", default=[], help="Extra writable directory (repeatable)."
@@ -1029,7 +1192,16 @@ def add_shared_options(parser: argparse.ArgumentParser, default_mode: str = "wri
         help="Do not sync live run progress to the Codex Worker MCP panel runs directory.",
     )
     parser.add_argument(
-        "--timeout", type=int, default=600, help="Timeout in seconds (default: 600)."
+        "--timeout",
+        type=int,
+        default=0,
+        help="Optional hard wall-clock ceiling in seconds (default: 0 = unlimited; rely on --idle-timeout).",
+    )
+    parser.add_argument(
+        "--idle-timeout",
+        type=int,
+        default=DEFAULT_IDLE_TIMEOUT_SEC,
+        help=f"Inactivity deadlock timeout in seconds when Codex produces zero output (default: {DEFAULT_IDLE_TIMEOUT_SEC}).",
     )
     parser.add_argument(
         "--log-dir", default=str(DEFAULT_LOG_ROOT), help="Directory for run logs and outputs."
@@ -1041,7 +1213,7 @@ def main() -> int:
     subparsers = parser.add_subparsers(dest="subcommand", required=True)
 
     p_exec = subparsers.add_parser("exec", help="Run a new non-interactive Codex task.")
-    add_shared_options(p_exec, default_mode="write")
+    add_shared_options(p_exec, default_mode="write", default_persist=True)
     p_exec.add_argument(
         "--worktree",
         nargs="?",
@@ -1054,7 +1226,7 @@ def main() -> int:
     p_exec.add_argument("--prompt-file", default=None, help="File containing the task prompt.")
 
     p_resume = subparsers.add_parser("resume", help="Resume an existing Codex session.")
-    add_shared_options(p_resume, default_mode="write")
+    add_shared_options(p_resume, default_mode="write", default_persist=True)
     p_resume.add_argument(
         "session_id", nargs="?", default=None, help="Session ID to resume (or pass --last)."
     )
@@ -1065,7 +1237,7 @@ def main() -> int:
     )
 
     p_review = subparsers.add_parser("review", help="Run a read-only code review.")
-    add_shared_options(p_review, default_mode="read-only")
+    add_shared_options(p_review, default_mode="read-only", default_persist=False)
     p_review.add_argument("--base", default=None, help="Review changes against a base branch.")
     p_review.add_argument("--commit", default=None, help="Review a specific commit SHA.")
     p_review.add_argument(
@@ -1085,6 +1257,22 @@ def main() -> int:
     codex_bin = find_codex_bin()
     codex_home = get_codex_home()
     initial_cwd = Path(args.cwd).resolve()
+
+    if args.subcommand == "resume" and not args.last:
+        if not args.session_id:
+            raise ValueError("Provide a session_id or pass --last.")
+        if not has_session_rollout(codex_home, args.session_id):
+            err_payload = {
+                "ok": False,
+                "exit_code": 1,
+                "error": (
+                    f"Session rollout not found for session_id={args.session_id!r}. "
+                    "Start a fresh `exec` run (sessions are now persisted by default)."
+                ),
+            }
+            print(json.dumps(err_payload, ensure_ascii=False, indent=2))
+            return 1
+
     run_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
     run_dir = Path(args.log_dir) / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -1153,10 +1341,8 @@ def main() -> int:
         cmd.append("resume")
         if args.last:
             cmd.append("--last")
-        elif args.session_id:
-            cmd.append(args.session_id)
         else:
-            raise ValueError("Provide a session_id or pass --last.")
+            cmd.append(args.session_id)
         cmd.append(prompt_text)
         has_prompt = True
     elif args.subcommand == "review":
@@ -1214,6 +1400,7 @@ def main() -> int:
         log_file,
         output_file,
         args.timeout,
+        idle_timeout=args.idle_timeout,
         quiet=args.quiet,
         fallback_model=fallback_model,
         panel_meta=panel_meta,
